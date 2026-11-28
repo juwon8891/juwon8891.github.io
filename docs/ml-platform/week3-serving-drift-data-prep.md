@@ -117,9 +117,7 @@ BentoML은 MLflow와 기본 통합되어 있어 `bentoml.mlflow.import_model`로
 ```python
 # Listing 6.1 MLflow 모델을 로컬 BentoML 스토어로 가져오기
 mlflow.set_tracking_uri("http://localhost:5000")
-os.environ["AWS_ACCESS_KEY_ID"] = "minio"
-os.environ["AWS_SECRET_ACCESS_KEY"] = "minio123"
-os.environ["AWS_ENDPOINT_URL"] = "http://localhost:9000"
+os.environ.setdefault("MLFLOW_S3_ENDPOINT_URL", "http://localhost:9000")
 
 model_name = "random-forest-classifier"
 model_stage = "Production"
@@ -128,6 +126,8 @@ bentoml.mlflow.import_model(
     model_uri=f"models:/{model_name}/{model_stage}",
 )
 ```
+
+2주차처럼 MLflow 클라이언트가 MinIO에 직접 접근하는 구성에서는 모델을 가져오는 프로세스에 읽기 자격 증명을 주입한다. MLflow 아티팩트 프록시를 쓴다면 서버가 저장소에 접근한다. 모델 아티팩트와 부속 파일은 등록된 버전과 실행 ID를 확인한 뒤 가져온다.
 
 ```bash
 bentoml models list
@@ -160,7 +160,7 @@ svc = bentoml.Service(
 
 @svc.on_startup
 async def initialise(context: bentoml.Context):
-    config = dotenv_values(ENV_FILE_NAME)       # .env 또는 production.env
+    config = {**dotenv_values(ENV_FILE_NAME), **os.environ}  # 런타임 환경 우선
     mlflow_client = MlflowClient(config["MLFLOW_HOST"])
     for model in mlflow_client.search_model_versions(
         f"name='{config['MLFLOW_MODEL_NAME']}'"
@@ -175,7 +175,7 @@ async def initialise(context: bentoml.Context):
 
 초기화 함수는 `@svc.on_startup`으로 서비스 시작 시 한 번 실행되며, 다음 일을 한다.
 
-- `python-dotenv`로 환경 파일을 읽는다. `ENV_NAME=production`이면 `production.env`, 그 외에는 `.env`를 읽는다.
+- 로컬에서는 `python-dotenv`로 설정 파일을 읽을 수 있다. 위 예제는 런타임 환경 변수를 우선하므로 같은 Bento를 서로 다른 설정으로 실행할 수 있다.
 
 - MLflow에서 Production 모델의 원천 run을 찾아 `column_list.pkl`을 내려받는다. 더미 변수 열의 순서를 학습 때와 맞추기 위해서다.
 
@@ -233,6 +233,8 @@ sequenceDiagram
 
 HTTP 200과 그럴듯한 응답이 나와도 학습과 같은 변환을 거쳤다는 보장은 없다. 같은 사용자의 배치 입력과 API 입력을 대조해 보고, 운영에서는 학습 때 fit한 인코더를 모델과 함께 저장해 추론에서 재사용해야 한다.
 
+[2주차의 단건·배치 비교 예제](week2-experiments-features-pipelines.md#추론-컴포넌트)는 같은 문제를 두 행으로 재현한다. BentoML 배포에서도 모델 버전과 전처리 아티팩트를 함께 고정하고, 준비 상태가 열린 뒤 기준 입력의 피처 벡터와 예측 결과를 대조한다. 온라인 스토어에 피처가 없을 때는 입력 누락을 처리하는 명시적인 정책을 적용한다. 모든 열을 0으로 채운 정상 응답만 남기면 이용자의 데이터가 실제로 없었던 경우와 전처리 오류를 구분하기 어렵다.
+
 #### bentofile.yaml
 
 `bentofile.yaml`은 Dockerfile과 비슷하지만 더 간결한 패키징 명세다.
@@ -244,17 +246,13 @@ labels:
   owner: ml-engineering-team
 include:
   - "service.py"
-  - "production.env"
   - "src/*.py"
   - "requirements.txt"
+exclude:
+  - ".env"
   - "*.env"
 python:
   requirements_txt: requirements.txt
-docker:
-  env:
-    - ENV_NAME=local
-    - AWS_ACCESS_KEY_ID=minio
-    - AWS_SECRET_ACCESS_KEY=minio123
 ```
 
 | 키 | 역할 |
@@ -263,17 +261,19 @@ docker:
 | `labels` | 키-값 메타데이터 (담당 팀 등) |
 | `include` | Bento에 넣을 파일. 설정 파일과 파이썬 소스 |
 | `python.requirements_txt` | 의존성 설치에 쓸 파일 |
-| `docker.env` | `ENV_NAME`은 읽을 설정 파일 선택, AWS 변수는 Feast가 MinIO에서 레지스트리를 읽을 때 사용 |
+| `exclude` | 환경 파일이 Bento에 들어가지 않도록 접근 경로를 제한 |
 
-`*.env`와 `production.env`가 Bento 안에 들어가고 자격 증명이 `docker.env`에 평문으로 박힌다. 실습에서는 편하지만, 실제 자격 증명을 담은 Bento를 원격 저장소로 올리면 그대로 노출된다. 운영 설정은 패키지와 분리해 런타임에 주입해야 한다.
+저자 명세는 환경 파일과 실습용 저장소 자격 증명을 함께 패키징한다. 위 명세는 해당 파일과 값을 빼고, 수정한 서비스에서 `MINIO_ACCESS_KEY`, `MINIO_SECRET_KEY`, `FEAST_REDIS_PASSWORD` 등의 설정을 실행 환경에서 읽는다. Feast와 MLflow가 직접 S3 API를 사용하는 구성에는 필요한 AWS 인증도 실행 환경에서 제공한다. Kubernetes에서는 엔드포인트를 ConfigMap에서, 자격 증명을 필요한 워크로드의 Secret 참조에서 받는다. 이미 실제 자격 증명을 포함한 이미지를 공유했다면 새 이미지를 올리는 것과 별도로 노출된 값을 교체한다.
 
 #### 빌드, 컨테이너화, 푸시
 
 ```bash
 bentoml build -f bento/bentofile.yaml
-Successfully built Bento(tag="income_classifier_service:uikaqdwva2bujj2r").
-
 bentoml list
+```
+
+```text
+Successfully built Bento(tag="income_classifier_service:uikaqdwva2bujj2r").
  Tag                                         Size       Model Size  Creation Time
  income_classifier_service:uikaqdwva2bujj2r  22.09 KiB  37.02 MiB   2026-10-31 17:39:49
 ```
@@ -881,7 +881,7 @@ python -W ignore -c "import bentoml, mlflow, evidently, feast; print(bentoml.__v
 
 ### BentoML 기본 서비스
 
-`.env`와 `production.env`의 Redis 비밀번호를 2주차 값으로 바꾼 뒤 모델을 가져오고 Bento를 빌드한다.
+2주차에 준비한 저장소 권한과 Redis 접속 설정을 로컬의 전용 실행 환경에 지정한다. `scripts/download_model.py`의 고정 인증값을 본문의 모델 가져오기 예제처럼 제거한다. 환경 변수 우선 로딩과 환경 파일을 제외한 `bentofile.yaml`을 적용한 뒤 모델을 가져오고 Bento를 빌드한다. 드리프트 서비스에도 같은 패키징 방식을 적용한다.
 
 ```bash
 cd bentoml
@@ -900,16 +900,21 @@ build(bento_tag, backend="docker", tag=(image_tag,))
 ```
 
 ```bash
-python -W ignore build_bento_image.py $TAG $TAG          # 3~10분, 이미지 약 2.57GB
+python -W ignore build_bento_image.py "$TAG" "$TAG"     # 3~10분, 이미지 약 2.57GB
 
-# 포트포워딩이 127.0.0.1에만 열려 있으므로 호스트 네트워크 사용
-docker run -d --name income-clf --network host \
-  --add-host host.docker.internal:127.0.0.1 $TAG
+docker run -d --name income-clf \
+  --publish 127.0.0.1:3000:3000 \
+  --env-file "${LOCAL_SERVICE_ENV_FILE:?컨테이너 실행용 환경 파일을 지정한다}" "$TAG"
 
-curl -s -X POST localhost:3000/predict -H "Content-Type: application/json" \
+curl -fsS -X POST http://127.0.0.1:3000/predict -H "Content-Type: application/json" \
   -d '{"user_id":"9f2ac416-06e1-44a0-87bd-d4787c85bf66"}'
+```
+
+```text
 {"income_category": "<=50K", "user_id": "9f2ac416-06e1-44a0-87bd-d4787c85bf66"}
 ```
+
+위 명령의 환경 파일에는 컨테이너 네트워크에서 접근할 수 있는 MLflow·MinIO·Redis 주소를 지정한다. 강의에서 포트 포워딩 주소를 사용한 Linux 호스트 네트워크 구성은 별도 실습 경로다. 기본 브리지 모드의 컨테이너에서 `127.0.0.1`은 컨테이너 자체를 가리킨다. 같은 네트워크의 서비스 이름이나 클러스터의 서비스 주소를 사용한다.
 
 ### Yatai 스택
 
@@ -926,9 +931,12 @@ Yatai 1.1.x는 세 차트로 나뉘며 버전을 모두 1.1.13으로 맞춘다. 
 kubectl -n yatai-system get secret yatai-env \
   -o jsonpath='{.data.YATAI_INITIALIZATION_TOKEN}' | base64 --decode
 
-# http://localhost:8081/setup?token=<토큰> 에서 관리자 생성 → API 토큰 발급(API 권한)
-bentoml yatai login --api-token <API 토큰> --endpoint http://localhost:8081
-bentoml push income_classifier_service:<Bento 태그>
+# 로컬 Setup 화면에서 관리자 생성 후, 발급한 API 토큰을 입력한다.
+read -r -s -p 'Yatai API token: ' YATAI_API_TOKEN
+printf '\n'
+bentoml yatai login --api-token "$YATAI_API_TOKEN" --endpoint http://127.0.0.1:8081
+unset YATAI_API_TOKEN
+bentoml push "${TAG:?빌드에서 확인한 Bento 전체 태그를 지정한다}"
 ```
 
 이미지 레지스트리는 클러스터 안에 `registry:2` Deployment로 두고, 노드마다 `alpine/socat` DaemonSet 프록시를 둔다. 노드의 containerd는 클러스터 DNS 이름을 풀 수 없으므로 이미지 pull은 노드의 `127.0.0.1:5000`으로, kaniko push는 클러스터 내부 이름으로 한다.
@@ -951,7 +959,7 @@ layers:
 bentoDeploymentNamespaces: ["yatai"]
 ```
 
-`automaticDomainSuffixGeneration`의 기본값(true)은 ingress-nginx의 외부 IP로 `*.sslip.io` 도메인을 만든다. kind에는 외부 IP도 ingress-nginx도 없으므로 고정값을 준다. 컴포넌트는 설치 직후 Yatai의 `default` 클러스터에 스스로 등록되며, PostgreSQL의 `yatai_component` 테이블에 `image-builder`, `deployment` 두 행이 생기면 UI의 배포 메뉴가 활성화된다.
+`automaticDomainSuffixGeneration`의 기본값(true)은 ingress-nginx의 외부 IP로 `*.sslip.io` 도메인을 만든다. kind에는 외부 IP도 ingress-nginx도 없으므로 고정값을 준다. 위 `secure: false`와 노드 루프백 프록시는 격리된 kind 실습 구성이다. 공유 레지스트리는 TLS와 인증을 적용하고, 빌더에는 지정한 저장소에 이미지를 쓸 권한만 부여한다. 컴포넌트는 설치 직후 Yatai의 `default` 클러스터에 스스로 등록되며, PostgreSQL의 `yatai_component` 테이블에 `image-builder`, `deployment` 두 행이 생기면 UI의 배포 메뉴가 활성화된다.
 
 ![Yatai 구성 요소](../assets/images/posts/ml-platform-week3/lab-yatai-components.png)
 
@@ -985,11 +993,11 @@ kubectl get bentorequest,bentodeployment -n yatai
 
 *출처: 스터디 실습 화면. kind 클러스터에 API 서버 파드와 러너 파드가 Running이다. 이벤트에는 metrics-server가 없어 HPA가 CPU 지표를 못 읽는다는 경고가 남는다.*
 
-배포가 끝나면 `kubectl -n yatai port-forward svc/income-classifier-service 3002:3000`으로 Swagger에 접속한다. 이 Bento는 MLflow, MinIO, Redis 주소를 로컬 포트포워딩 기준으로 갖고 있어, 파드 안에서는 `/predict`가 연결 오류를 낼 수 있다. 그 경우 `production.env`를 클러스터 내부 서비스 이름으로 바꿔 Bento를 다시 빌드해야 한다.
+배포가 끝나면 `kubectl -n yatai port-forward svc/income-classifier-service 3002:3000`으로 Swagger에 접속한다. 파드에서 `/predict`가 연결 오류를 내면 배포 설정에 주입한 MLflow, MinIO, Redis 주소를 확인한다. 클러스터 안에서 쓸 서비스 이름을 런타임에 전달하면 환경마다 Bento를 다시 빌드할 필요가 없다.
 
 ### Evidently UI와 드리프트 파이프라인
 
-Evidently UI는 `evidently==0.5.0`, `litestar==2.12.1`, `sniffio`를 설치하고 `ENTRYPOINT ["evidently", "ui"]`로 실행하는 이미지를 만들어 `evidently` 네임스페이스에 배포한다. `create_remote_project.py`로 프로젝트를 만들고 `build_evidently_dashboard.py`로 패널을 구성한 뒤, 출력된 프로젝트 ID와 `http://evidently-ui.evidently.svc.cluster.local:8000`을 `production.env`에 넣는다. 두 스크립트는 서버를 설치하지 않으며 기본 접속 주소는 로컬 8000이다.
+Evidently UI는 `evidently==0.5.0`, `litestar==2.12.1`, `sniffio`를 설치하고 `ENTRYPOINT ["evidently", "ui"]`로 실행하는 이미지를 만들어 `evidently` 네임스페이스에 배포한다. `create_remote_project.py`로 프로젝트를 만들고 `build_evidently_dashboard.py`로 패널을 구성한 뒤, 출력된 프로젝트 ID와 `http://evidently-ui.evidently.svc.cluster.local:8000`을 서비스의 실행 설정에 넣는다. 두 스크립트의 기본 접속 주소는 로컬 8000이다.
 
 드리프트 파이프라인은 컴포넌트 이미지를 빌드해 kind 노드에 넣고, 5장 실행 파라미터에 드리프트용 값을 더해 실행한다.
 
@@ -1030,8 +1038,9 @@ c.create_run_from_pipeline_package("income_classifier_pipeline_with_drift.yaml",
 bentoml build -f bento/bentofile_with_drift.yaml
 python -W ignore build_bento_image.py $DT income-classifier-drift:${DT#*:}
 
-docker run -d --name income-clf-drift --network host \
-  --add-host host.docker.internal:127.0.0.1 \
+docker run -d --name income-clf-drift \
+  --publish 127.0.0.1:3001:3001 \
+  --env-file "${LOCAL_DRIFT_ENV_FILE:?드리프트 서비스용 환경 파일을 지정한다}" \
   -e BENTOML_PORT=3001 -e BENTOML_CONFIG_OPTIONS="api_server.workers=1" \
   income-classifier-drift:${DT#*:}
 
@@ -1121,7 +1130,7 @@ spec:
 | 노트북에 PodDefault 환경 변수가 없음 | 네임스페이스에 `app.kubernetes.io/part-of=kubeflow-profile` 레이블 필요 |
 | 책 Listing 7.5 `NameError` | `count_word`와 `count_word_op` 이름 불일치, 함수 이름 덮어쓰기 |
 
-책의 Yatai는 2023년 이후 릴리스가 없다. 스터디에서는 대안으로 Yatai 없이 Bento 이미지를 KServe InferenceService의 사용자 컨테이너로 띄우는 구성과, 처음부터 KServe의 MLflow 런타임으로 레지스트리 모델을 서빙하는 구성도 함께 다뤘다.
+Yatai 공식 저장소는 아카이브 상태다. 위 버전 조합은 원서 실습을 재현하는 용도로 본다. 스터디에서는 대안으로 Bento 이미지를 KServe InferenceService의 사용자 컨테이너로 띄우는 구성과, KServe의 MLflow 런타임으로 레지스트리 모델을 서빙하는 구성도 함께 다뤘다. [Yatai 공식 저장소](https://github.com/bentoml/Yatai)
 
 | 구분 | 책 (부록 A) | 2026년 대체 구성 예 |
 |------|-------------|---------------------|
@@ -1157,7 +1166,7 @@ spec:
 - [practical-mlops/object-detection-project (chapter_7)](https://github.com/practical-mlops/object-detection-project)
 - [ML Platform Engineering Part 2 핸즈온 (악분)](https://github.com/choisungwook/portfolio/tree/master/mlops/ml-platform-engineering-part2)
 - [MLflow → BentoML → KServe 서빙과 드리프트 (윤창섭)](https://blog.somnitor.dev/posts/94/kserve-evidently-drift)
-- [BentoML Documentation](https://docs.bentoml.com/)
+- [BentoML Documentation](https://docs.bentoml.com/en/latest/)
 - [Yatai](https://github.com/bentoml/Yatai)
 - [Evidently 데이터 드리프트 알고리즘](https://docs-old.evidentlyai.com/reference/data-drift-algorithm)
 - [Kubeflow Notebooks](https://www.kubeflow.org/docs/components/notebooks/overview/)

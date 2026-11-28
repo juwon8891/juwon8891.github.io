@@ -56,14 +56,9 @@ tags:
 
 머신러닝에는 두 가지 소프트웨어 스택이 필요하다. 하나는 대량의 데이터로 가중치를 조정하는 **훈련 파이프라인**이고, 다른 하나는 훈련된 모델에 처음 보는 데이터를 넣어 출력을 얻는 **인퍼런스(예측)**다. ML 모델은 숫자만 처리하므로 훈련 파이프라인은 입력 데이터를 텐서(tensor)라는 다차원 수치로 변환한다.
 
-| 구분 | Inference | Reasoning |
-|------|-----------|-----------|
-| 본질 | 결과 중심: 학습된 패턴으로 즉시 답을 도출 | 과정 중심: 문제를 분해하고 근거를 짚어 가는 사고 과정 |
-| 목적 | 새로운 데이터에 대한 예측·응답 생성 | 복잡한 문제 해결, 단계별 검증 |
-| 속도 | 매우 빠름 (단일 연산 경로) | 느림 (여러 번의 내부 사고 단계) |
-| 사례 | 이미지 분류, 챗봇의 즉각 응답 | 수학 문제 풀이, 코드 작성, 논리 증명 |
+분류 모델은 보통 한 번의 순전파로 결과를 얻는다. 자기회귀 언어 모델은 추론 중 앞서 생성한 토큰을 이용해 다음 토큰을 반복해서 예측한다. 복잡한 문제 풀이에 더 많은 생성 토큰이나 계산을 할당하는 모델도 있다. 서빙 시간을 비교할 때는 모델 크기, 입력 길이, 생성한 토큰 수를 함께 본다.
 
-처음부터 훈련하려면 가중치 수에 비례하는 막대한 데이터가 필요하다. 그래서 다른 데이터로 이미 훈련된 **파운데이션 모델**에 목적에 맞는 능력만 추가로 학습시키는 **전이학습(transfer learning)**을 쓰며, 이때 모든 가중치가 아닌 일부만 갱신해도 된다. 사용자 피드백(오래 보기 같은 암묵적 피드백, '좋아요' 같은 명시적 피드백)은 RLHF(Reinforcement Learning from Human Feedback)로 모델을 더 훈련하는 데 쓰인다.
+모델을 처음부터 훈련하려면 과제에 맞는 데이터와 계산 자원이 필요하다. 이미 훈련된 모델을 가져와 일부 가중치나 별도 어댑터를 갱신하는 **전이학습(transfer learning)**을 사용하면 훈련 범위를 줄일 수 있다. 사용자 평가나 선호 데이터는 RLHF(Reinforcement Learning from Human Feedback) 같은 후훈련 방식에 활용할 수 있다. 클릭이나 체류 시간에서 얻은 신호를 학습에 쓰려면 사용 목적과 품질을 확인한 뒤 데이터셋으로 구성한다.
 
 ML 활용 사례는 다섯 가지 특징으로 분해하면 이해하기 쉽다. 고양이 사진 분류를 예로 들면 다음과 같다.
 
@@ -341,19 +336,31 @@ ML의 가치는 시간이 지남에 따라 지속적으로 개선되는 **폐쇄
 | 변경 계기 | 재학습할 때마다 | 로직·구조를 고칠 때 |
 
 ```python
-class SmallNet(nn.Module):           # 코드: 구조를 정의한다
+import torch
+from torch import nn
+
+
+class SmallNet(nn.Module):
     def __init__(self):
         super().__init__()
         self.fc1 = nn.Linear(784, 128)
         self.fc2 = nn.Linear(128, 10)
 
-torch.save(model.state_dict(), "weights.pt")   # 가중치(숫자)만 저장
+    def forward(self, inputs):
+        return self.fc2(self.fc1(inputs).relu())
 
-model = SmallNet()                              # 로드할 때는 코드가 필요
-model.load_state_dict(torch.load("weights.pt"))
+
+model = SmallNet().eval()
+torch.save(model.state_dict(), "weights.pt")
+
+restored = SmallNet().eval()
+restored.load_state_dict(torch.load("weights.pt", map_location="cpu", weights_only=True))
+with torch.inference_mode():
+    sample = torch.zeros(1, 784)
+    torch.testing.assert_close(restored(sample), model(sample))
 ```
 
-`state_dict`처럼 가중치만 저장하면 아키텍처 코드가 반드시 필요하고, TorchScript·ONNX·SavedModel은 연산 구조까지 담아 코드 없이 로드할 수 있다. 구조를 바꾼 코드로 예전 가중치를 불러오면 에러가 나거나, 더 나쁘게는 조용히 엉뚱한 결과가 나온다. 그래서 모델마다 짝이 되는 코드 커밋을 메타데이터로 기록한다. pickle 파일은 로드할 때 코드를 실행할 수 있으므로 출처를 모르는 모델 파일을 `pickle.load`하면 보안 위험이 있다.
+`state_dict`를 복원하려면 맞는 아키텍처 코드가 필요하다. ONNX나 SavedModel처럼 연산 구조를 담은 형식은 해당 런타임에서 읽는다. 같은 가중치를 불러와도 전처리와 의존성이 바뀌면 입력이나 결과가 달라질 수 있다. 그래서 코드 커밋과 가중치 버전을 연결하고, 위 예제처럼 같은 샘플의 복원 전후 출력을 비교한다. 외부 아티팩트를 받을 때는 신뢰할 수 있는 저장소와 예상 체크섬을 확인한다. PyTorch `weights_only=True`는 역직렬화 범위를 제한한다. [PyTorch `torch.load` 문서](https://docs.pytorch.org/docs/stable/generated/torch.load.html)
 
 **리니지(lineage)**는 "이 모델이 무엇으로부터 어떤 과정을 거쳐 만들어졌는가"를 잇는 계보다.
 
@@ -645,7 +652,7 @@ EDA는 한 번으로 끝나지 않는다. 루프를 돌면서 데이터셋에 �
 | 혁신과 실험 가속 | 인프라를 추상화하고 버전 관리·리니지·A/B 테스트 환경을 제공해 데이터 과학자가 모델 개발에 집중 |
 | 비용 최적화 | 팀별 사일로를 없애고 컴포넌트를 공유하며, 자동 스케일링과 비용 모니터링 가능 |
 | 팀 간 협업 | 표준 도구와 가시성으로 도메인 경계를 넘는 협업 |
-| 효율성 향상 | 데이터 마이닝, 전처리, 피처 엔지니어링, 훈련, 배포의 반복 작업을 자동화해 결정론적 출력 보장 |
+| 효율성 향상 | 전처리, 피처 엔지니어링, 훈련, 배포를 자동화해 같은 절차를 반복 실행 |
 | 반복성·추적성 | 변화를 가시화하고 모니터링·디버깅·롤백 수단 제공 |
 | 스케일링 | 공통 워크플로와 최적화된 리소스 배분으로 대용량 처리 표준화 |
 
@@ -688,6 +695,19 @@ Google에 따르면 ML 루프 각 단계의 자동화 수준이 조직의 MLOps 
 
 레벨은 대략적인 기준이며 단계 간 난이도가 선형적으로 증가하지도 않는다. 다만 현재 위치를 파악하면 MLOps 문화를 구축하며 발전하기 위한 다음 단계를 계획하는 데 도움이 된다.
 
+### 첫 프로덕션 적용에 남길 기록
+
+자동화 수준과 별도로, 새 모델을 운영으로 넘길 때는 모델을 다시 찾고 검증할 수 있어야 한다. 예를 들어 신분증 검출기의 점수가 낮아졌다면 어떤 모델이 처리했는지, 학습·검증에 쓴 이미지 집합이 무엇인지, 어떤 결과를 기준으로 승격했는지 알아야 한다.
+
+| 기록 | 포함할 값 | 확인하는 질문 |
+| --- | --- | --- |
+| 실험 | 코드 커밋, 데이터 스냅샷, 분할 방법, 시드와 의존성 | 같은 조건의 평가를 다시 실행할 수 있는가? |
+| 등록 | 학습 run ID, 모델 버전, 아티팩트 URI와 체크섬 | 레지스트리에서 선택한 파일이 실제 평가한 파일인가? |
+| 승격 | 비교한 기준 모델, 평가셋과 지표, 검증 결과 | 후보가 합의한 품질과 입력·출력 계약을 만족하는가? |
+| 운영 | 배포 이미지 digest, 실제 모델 버전, 직전 정상 조합 | 알림이 어느 배포에서 시작됐고 복구할 파일을 찾을 수 있는가? |
+
+학습은 라이브러리, 장치, 병렬 연산 설정의 영향을 받는다. 시드와 버전을 고정해도 환경이 다르면 비트 단위 일치를 기대하기 어렵다. 재실행 검증에서는 같은 입력의 예측 차이나 평가 지표 차이의 허용 범위를 함께 정한다.
+
 ## 마무리
 
 - ML 수명주기는 실험 단계(문제 정의 → 데이터 → 버전 관리 → 훈련 → 평가 → 검증)와 프로덕션 단계(자동화된 파이프라인 + 배포 + 모니터링 + 재훈련)로 나뉘며, 거의 모든 단계에서 반복이 일어나므로 처음부터 오케스트레이션 파이프라인으로 자동화한다.
@@ -707,11 +727,11 @@ Google에 따르면 ML 루프 각 단계의 자동화 수준이 조직의 MLOps 
 - [Kubeflow Pipelines](https://www.kubeflow.org/docs/components/pipelines/overview/)
 - [Feast](https://feast.dev/)
 - [MLflow](https://mlflow.org/)
-- [BentoML](https://www.bentoml.com/)
+- [BentoML 문서](https://docs.bentoml.com/en/latest/)
 - [Evidently AI](https://www.evidentlyai.com/)
 - [CVAT](https://github.com/cvat-ai/cvat)
 - [Ultralytics YOLO Docs](https://docs.ultralytics.com/)
-- [MovieLens 1M Dataset](https://grouplens.org/datasets/movielens/1m/)
+- [MovieLens 1M 데이터 설명](https://files.grouplens.org/datasets/movielens/ml-1m-README.txt)
 - [MLOps: Continuous delivery and automation pipelines in machine learning (Google Cloud)](https://cloud.google.com/architecture/mlops-continuous-delivery-and-automation-pipelines-in-machine-learning)
 - [roadmap.sh - MLOps](https://roadmap.sh/mlops)
 - [MIDV-500 데이터셋](https://arxiv.org/abs/1807.05786)

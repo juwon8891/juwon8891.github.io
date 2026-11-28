@@ -409,9 +409,9 @@ def pipeline(epochs: int = 1, batch: int = 8, random_state: int = 42):
 |------|---------------|----------|
 | 실행 순서 | 입출력 연결로 KFP가 추론 | 데이터 흐름이 보이지 않으므로 `.after()`로 직접 지정 |
 | 캐시 | 입력이 같으면 이전 출력 재사용 | 캐시는 PVC 안의 파일을 모른다. 앞 단계가 캐시로 건너뛰면 새 PVC가 빈 채로 학습이 실패 |
-| 데이터 보존 | 아티팩트가 실행 기록과 함께 남음 | 실행이 끝나면 `DeletePVC`로 사라짐. 남길 결과는 오브젝트 스토리지로 |
-| 스케줄링 | 노드 제약 없음 | `ReadWriteOnce`는 한 노드에만 붙음. 다음 단계가 다른 노드에 배치되면 대기 |
-| 실패 시 정리 | 해당 없음 | `DeletePVC`는 앞 단계가 성공해야 실행돼 실패한 실행의 PVC가 남음 |
+| 데이터 보존 | 파일은 아티팩트 저장소의 보존 정책을 따름 | `DeletePVC`는 PVC를 삭제함. 실제 볼륨의 보존 여부는 PV 회수 정책에 따름 |
+| 스케줄링 | 데이터를 가져올 수 있는 노드에서 실행 | `ReadWriteOnce`는 한 노드의 읽기·쓰기 마운트를 허용함. 같은 노드의 여러 Pod가 접근할 수 있음 |
+| 실패 시 정리 | 업로드한 중간 파일은 저장소 정책으로 정리 | 이 DAG에서 `DeletePVC`는 앞 단계가 성공해야 실행되므로 실패한 실행의 PVC가 남을 수 있음 |
 
 저자 저장소의 `pipeline_with_pvc.py`는 책 리스팅과 거의 같고, 그대로 쓰면 세 곳에서 막힌다.
 
@@ -422,6 +422,20 @@ def pipeline(epochs: int = 1, batch: int = 8, random_state: int = 42):
 - 캐시를 검증 단계에서만 끈다. 같은 파라미터로 다시 돌리면 다운로드와 분할이 캐시로 처리되고, 새로 만든 빈 PVC에서 학습이 시작된다. PVC에 결과를 쓰는 단계는 모두 캐시를 꺼야 한다.
 
 PVC가 오브젝트 스토리지를 대체하는 것은 아니다. PVC는 한 실행 동안 여러 단계가 같은 파일을 나눠 쓰는 작업 공간이고, 실행 뒤에도 남아야 할 데이터셋 버전과 모델, 평가 결과는 오브젝트 스토리지에 둔다. PVC가 지워지면 무엇으로 학습했는지 알 수 없으므로, 원본 URI와 분할 시드는 실행 기록에 따로 남긴다.
+
+### PVC 연결이 멈췄을 때 확인할 것
+
+Pod에서 PVC가 보인다는 것과 그 볼륨을 원하는 노드에 마운트할 수 있다는 것은 별개다. `Pending`이면 PVC 이벤트에서 스토리지 클래스와 프로비저닝을 먼저 본다. PVC가 `Bound`인데 Pod가 대기하면 마운트 이벤트와 PV의 노드 제약을 비교한다. `WaitForFirstConsumer`를 사용하는 스토리지 클래스는 소비 Pod가 정해지기 전까지 PVC가 `Pending`일 수 있다.
+
+```bash
+kubectl -n "$NS" describe pvc "$PVC_NAME"
+kubectl -n "$NS" describe pod "$POD_NAME"
+kubectl get pv "$PV_NAME" -o custom-columns=NAME:.metadata.name,CLASS:.spec.storageClassName,RECLAIM:.spec.persistentVolumeReclaimPolicy
+```
+
+동일한 노드에서도 하나의 Pod만 읽기·쓰기 마운트하도록 제한하려면 스토리지 드라이버와 클러스터에서 `ReadWriteOncePod`를 지원하는지 확인한다. 실패한 실행을 정리할 때는 해당 PVC를 만든 실행 ID와 현재 사용하는 Pod를 대조한다. 외부 보존이 필요한 `best.pt`, 검증 지표, 데이터셋 식별자와 체크섬은 일회성 볼륨을 정리하기 전에 등록하고, 재개할 때 같은 조합을 다시 읽을 수 있는지 확인한다. [Kubernetes PV 접근 모드와 회수 정책](https://kubernetes.io/docs/concepts/storage/persistent-volumes/)
+
+이미지 검증에서는 분할에 사용한 장면 ID까지 함께 기록한다. 한 장면의 프레임을 여러 폴더에 나누면 파일 이름이 모두 달라도 같은 배경과 카드가 검증에 들어갈 수 있다. train·validation·test의 장면 ID 교집합이 비어 있는지와 이미지·라벨 짝이 맞는지를 학습 전에 검사하고, 모델 평가에는 같은 버전의 라벨 스냅샷을 사용한다.
 
 ## 실습 환경
 
@@ -455,6 +469,8 @@ images=256 scenes=40 frames=6 empty=16
 ```
 
 추천 쪽은 MovieLens 25M 대신 같은 GroupLens의 ml-latest-small(평점 100,836건, 사용자 610명, 영화 9,724편)을 7장과 같은 방식(75:15:10, `random_state=42`)으로 나눴다.
+
+위 무작위 분할은 책의 파일 처리와 QA를 확인하는 데 썼다. 운영에서 과거 상호작용으로 미래 추천을 평가할 때는 실제 적용 시점처럼 먼저 시간 경계를 정하고, 경계 이후의 평점이 사용자 임베딩이나 후보 인기 통계에 들어가지 않게 한다. 학습에서 보지 못한 사용자·영화는 기존 사용자 집단과 분리해 폴백과 추천 품질을 함께 평가한다.
 
 ### 분할과 학습
 
@@ -532,4 +548,4 @@ RESULT split_scene  {"val": {"map50": 0.995, "map50_95": 0.991}, "test": {"map50
 - [Kubeflow Pipelines: Platform-specific features (kfp-kubernetes)](https://www.kubeflow.org/docs/components/pipelines/user-guides/core-functions/platform-specific-features/)
 - [Ultralytics YOLOv8 Train](https://docs.ultralytics.com/modes/train/)
 - [Ultralytics YOLO 데이터셋 형식](https://docs.ultralytics.com/datasets/detect/)
-- [MovieLens 25M](https://grouplens.org/datasets/movielens/25m/)
+- [MovieLens 25M 데이터 설명](https://files.grouplens.org/datasets/movielens/ml-25m-README.html)

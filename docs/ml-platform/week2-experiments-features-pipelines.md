@@ -137,11 +137,12 @@ for i in df.iloc[:, :-1].select_dtypes(include="object").columns:
 
 #### MLflow 추적
 
-`mlflow ui`(기본 포트 5000)는 노트북 밖에서 띄운다. 책 본문은 MLflow 2.6.0 기준이지만 실습 저장소는 3.0.0을 쓴다. 팀이 함께 쓰는 서버라면 메타데이터 백엔드와 아티팩트 저장소를 지정해 `mlflow server`로 띄운다.
+`mlflow ui`(기본 포트 5000)는 노트북 밖에서 띄운다. 책 본문은 MLflow 2.6.0 기준이고 이 실습 저장소는 3.0.0을 쓴다. 아래는 로컬에만 바인딩하고 클라이언트가 S3 호환 저장소에 직접 접근하도록 설정한 예다. 지정한 버킷은 먼저 준비한다.
 
 ```bash
-mlflow server --host 0.0.0.0 --port 5000 \
-  --backend-store-uri sqlite:////path/to/mlflow.db \
+mlflow server --host 127.0.0.1 --port 5000 \
+  --backend-store-uri sqlite:///mlflow.db \
+  --no-serve-artifacts \
   --default-artifact-root s3://mlflow-artifacts/chapter-4
 ```
 
@@ -165,7 +166,7 @@ with mlflow.start_run(run_name=f"eda-{uuid.uuid4()}"):
 
 - `run_name`에 `uuid4()`를 붙여 EDA용 run과 모델 학습 run을 구분한다. 이름을 주지 않으면 MLflow가 `nervous-skunk-625` 같은 이름을 자동으로 붙인다.
 
-- `log_artifacts`는 파일을 MLflow 서버로 보내지 않고 **노트북 클라이언트가 객체 저장소(MinIO)에 직접 업로드**한다. 그래서 노트북 환경에도 `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, S3 엔드포인트 설정이 필요하다. 서버의 SQLite에는 run ID, 이름, 시간 같은 메타데이터만 저장된다.
+- 위 `--no-serve-artifacts` 설정에서 `log_artifacts`는 **노트북 클라이언트가 객체 저장소(MinIO)에 직접 업로드**한다. 클라이언트에 S3 엔드포인트와 저장소 권한이 필요하다. 다른 실습의 `--serve-artifacts` 구성에서는 서버가 아티팩트 요청을 프록시하고 서버 쪽에 저장소 권한을 둔다. 두 방식 모두 SQLite에는 run ID와 아티팩트 위치 같은 메타데이터가 저장된다. 프록시 구성을 공유 환경에 둘 때는 서버 앞에서 인증·인가를 적용한다.
 
 - 저장 위치는 `s3://mlflow-artifacts/<root>/<실험ID>/<run ID>/artifacts/` 형태다. 업로드는 루프가 끝난 뒤에 일어나므로, 중간에 예외가 나면 아티팩트 없이 run만 FAILED로 남는다. 로컬 폴더에 예전 파일이 남아 있으면 그것도 함께 올라간다.
 
@@ -226,7 +227,7 @@ with mlflow.start_run() as run:
     tree = DecisionTreeClassifier()
     run_id = run.info.run_id
 
-    train_df = pd.concat([X_train, pd.Series(y_train.ravel())], axis=1)
+    train_df = X_train.assign(Target=y_train.ravel())
     train_df_path = f"income-classifier-datasets/train-{run_id}.csv"
     save_df_to_minio(train_df, "mlflow-datasets", train_df_path)
     # test_df, feature_df도 같은 방식으로 저장
@@ -255,7 +256,7 @@ with mlflow.start_run() as run:
 MLflow 3.0에서는 `log_model`이 run의 아티팩트 폴더가 아니라 별도의 **logged model**로 저장된다. 그래서 이후 모델 등록 때 `Run ... has no artifacts at artifact path 'income-classifier'` 경고가 나오지만, sklearn 모델은 MLflow가 `models:/m-...`로 대체해 등록에 성공한다.
 
 !!! warning "훈련 CSV에 빈 행이 섞이는 문제"
-    MinIO에 올라간 훈련 CSV는 24,129행이 아니라 헤더 포함 28,935줄이고, 뒷부분은 피처가 비어 있는 `,,,,...,0.0` 행이다. 테스트 CSV도 6,033행이 아니라 10,924줄이다. `pd.concat(axis=1)`은 인덱스로 행을 맞추는데, `X_train`의 인덱스는 섞인 원본 인덱스이고 `pd.Series(y_train.ravel())`의 인덱스는 0부터 시작하는 새 인덱스다. 그래서 두 인덱스의 합집합만큼 행이 생긴다(24,129 + 24,129 − 겹치는 약 80% ≈ 28,934). 학습 자체는 `X_train`과 `y_train`을 직접 쓰므로 영향이 없지만, MLflow에 기록된 데이터셋은 실제 학습 데이터와 다르다. `pd.Series(y_train.ravel(), index=X_train.index)`처럼 인덱스를 맞추면 해결된다.
+    원본 코드가 올린 훈련 CSV는 24,129행 대신 헤더 포함 28,935줄이었고, 테스트 CSV는 6,033행 대신 10,924줄이었다. `pd.concat(axis=1)`이 섞인 피처 인덱스와 새로 만든 정답 인덱스를 합쳤기 때문이다. 위 예제는 같은 순서로 분할한 정답 배열을 `assign`으로 붙여 원본 행 수와 순서를 보존한다. 테스트 CSV에도 같은 수정을 적용하고, 업로드 전에 행 수와 정답 결측 수를 확인한다.
 
 XGBoost는 `mlflow.xgboost.autolog()` 한 줄로 **자동 로깅(autologging)**을 켠다. 자동 로깅은 파라미터, 학습 중 지표, 모델, 피처 중요도 플롯을 명시적 코드 없이 기록하지만, 직접 계산한 커스텀 지표는 기록하지 않으므로 `log_metric`으로 따로 남겨야 한다. 훈련 데이터셋도 데이터프레임이 아닌 배열로 기록된다.
 
@@ -372,7 +373,7 @@ containers:
     image: python:3.11-slim
     command: ["sh", "-c"]
     args:
-      - pip install --no-cache-dir "mlflow>=3,<4" &&
+      - pip install --no-cache-dir "mlflow==3.0.0" &&
         mlflow server --host 0.0.0.0 --port 5000
         --backend-store-uri sqlite:////data/mlflow.db
         --artifacts-destination /data/artifacts --serve-artifacts
@@ -410,20 +411,25 @@ MLflow로 모델을 추적·등록해도, 훈련과 추론 전반에서 피처 �
 
 #### 온라인 스토어 준비
 
-원서 부록 A.2.1은 Feast 온라인 스토어로 쓸 Redis를 쿠버네티스에 설치한다. 비밀번호는 매니페스트에 쓰지 않고 Secret에서 환경 변수로 주입하며, 프로브는 `REDISCLI_AUTH` 환경 변수로 인증해 명령 인자에 비밀번호가 드러나지 않게 한다.
+원서 부록 A.2.1은 Feast 온라인 스토어로 쓸 Redis를 쿠버네티스에 설치한다. 아래 예제에서는 `redis-auth` Secret의 `redis.conf`에 서버 인증 설정을 두고 파일로 마운트한다. 같은 인증값의 `redis-password` 키는 프로브의 `REDISCLI_AUTH`에 전달한다. 인증 정보를 서버 명령 인자에 넣지 않는다.
 
 ```yaml
 containers:
   - name: redis
     image: redis:8.0.6
-    args: ["redis-server", "--requirepass", "$(REDIS_PASSWORD)", "--appendonly", "yes"]
+    args: ["redis-server", "/run/redis-auth/redis.conf", "--appendonly", "yes"]
     env:
-      - name: REDIS_PASSWORD
-        valueFrom: { secretKeyRef: { name: redis-auth, key: redis-password } }
       - name: REDISCLI_AUTH          # redis-cli가 읽는 인증 환경 변수
         valueFrom: { secretKeyRef: { name: redis-auth, key: redis-password } }
+    volumeMounts:
+      - { name: redis-auth, mountPath: /run/redis-auth, readOnly: true }
     readinessProbe:
-      exec: { command: ["redis-cli", "ping"] }
+      exec: { command: ["sh", "-ec", 'test "$(redis-cli ping)" = PONG'] }
+volumes:
+  - name: redis-auth
+    secret:
+      secretName: redis-auth
+      items: [{ key: redis.conf, path: redis.conf }]
 ```
 
 피처 원천 parquet 3개(`demographic_features.parquet`, `relationship_features.parquet`, `occupational_features.parquet`, 각 약 1.4MiB)는 `feature-data-sets` 버킷에, 레지스트리는 `feature-registry` 버킷에 둔다.
@@ -529,6 +535,12 @@ print(online_features.to_df())
 
 `feast apply`와 `feast materialize`는 다른 작업이다. 레지스트리에 FeatureView가 보인다고 Redis에 값이 있다는 뜻은 아니며, materialize를 하지 않았거나 Redis가 비어 있으면 엔티티가 있어도 값이 `None`으로 나온다. 원천 파일이 갱신되면 materialize를 다시 해야 온라인 값에 반영된다.
 
+#### 이벤트 시각과 서비스에서 읽을 수 있었던 시각
+
+같은 엔티티의 과거 피처는 예측 기준 시각을 넘지 않고 FeatureView의 TTL(Time to Live) 범위에 있는 값으로 조인한다. TTL은 학습 작업을 시작한 시각이 아니라 각 엔티티 행의 기준 시각에 적용된다. 예를 들어 10:00 예측을 재현할 때 피처 이벤트가 09:55였어도 그 값이 10:07에 수집됐다면 당시 온라인 요청은 그 값을 볼 수 없었다. 이렇게 늦게 들어오는 소스에서는 수집·게시 시각을 보존하고, 재현할 때 사용할 스냅샷이나 시각 조건도 별도로 정한다. [Feast point-in-time joins](https://docs.feast.dev/getting-started/concepts/point-in-time-joins)
+
+전처리의 학습도 분할 이후에 한다. 원본 노트북은 전체 데이터를 더미 변환한 다음 분할하므로 평가 데이터에만 있는 범주까지 학습 열에 포함될 수 있다. 학습 데이터로 범주와 결측 처리 규칙을 결정하고, 해당 인코더를 검증·서빙에서 재사용하면 한 행 요청과 배치에서 같은 피처 값을 얻을 수 있다.
+
 SDK를 쓰지 않는 언어의 애플리케이션을 위해 `feast serve`로 피처 서버(기본 포트 6566)를 띄울 수 있다.
 
 ```bash
@@ -594,8 +606,10 @@ def get_data(minio_host, access_key, secret_key, bucket_name, file_name, data_ou
 
 메인 블록은 `argparse`로 `--minio_host`, `--access_key`, `--secret_key`, `--bucket_name`, `--file_name`, `--data_output_path`를 받아 `get_data`에 넘긴다. 컨테이너화는 파이썬 베이스 이미지에 의존성을 설치하고 소스를 복사하는 단순한 Dockerfile로 한다.
 
+위 서명과 `secure=False`는 원본의 격리된 실습 구성을 설명한다. 공유 환경에서는 아래 런타임 Secret 방식으로 입력 계약을 변경하고, 저장소 연결에 TLS를 사용한다.
+
 ```dockerfile
-FROM python:3.10-slim-buster
+FROM python:3.10-slim-bookworm
 WORKDIR /app
 RUN apt-get update && apt-get install --no-install-recommends -y build-essential \
     && apt-get clean && rm -rf /tmp/* /var/tmp/*
@@ -606,8 +620,9 @@ COPY . /app
 ```
 
 ```bash
-docker build . -t <docker_id>/read-minio-data:latest
-docker push <docker_id>/read-minio-data:latest
+image="${DOCKER_NAMESPACE:?레지스트리 네임스페이스를 설정한다}/read-minio-data:chapter5"
+docker build -t "$image" .
+docker push "$image"
 ```
 
 마지막으로 쿠버네티스 객체를 정의하듯 YAML로 컴포넌트 명세를 쓴다.
@@ -625,7 +640,7 @@ outputs:
 - {name: data_output, type: Dataset}
 implementation:
   container:
-    image: <docker_id>/read-minio-data:latest
+    image: registry.example.com/team/read-minio-data:chapter5
     command:
     - python3
     - /app/src/read_data/read_data.py
@@ -639,7 +654,7 @@ implementation:
     - {outputPath: data_output}
 ```
 
-`data_output`을 `outputs` 아래에 `Dataset` 타입으로 선언했기 때문에 KFP는 이것이 컴포넌트의 출력임을 안다. 모델 이름 같은 작은 값은 `inputValue` 파라미터로, 파일은 `inputPath`/`outputPath` 아티팩트로 넘긴다.
+`image`에는 위에서 실제로 푸시한 이미지 이름을 넣는다. `data_output`은 KFP가 관리하는 `Dataset` 출력 경로다. 모델 이름 같은 작은 값은 `inputValue` 파라미터로, 파일은 `inputPath`/`outputPath` 아티팩트로 넘긴다. 위 명세는 컴포넌트 구조를 보여주는 발췌다. 저장소 인증을 적용할 때는 아래의 런타임 Secret 방식에 맞춰 코드와 입력 계약을 함께 바꾼다.
 
 #### 피처 조회 컴포넌트
 
@@ -696,40 +711,65 @@ def perform_inference(minio_host, access_key, secret_key, model_name, model_type
     mlflow.set_tracking_uri(mlflow_host)
     mlflow_client = MlflowClient(mlflow_host)
 
-    model_run_id = next((m.run_id for m in mlflow_client.search_model_versions(
-        f"name='{model_name}'") if m.current_stage == model_stage), None)
-    if not model_run_id:
+    stage_versions = mlflow_client.get_latest_versions(model_name, stages=[model_stage])
+    if not stage_versions:
         raise ValueError(f"No model found in stage {model_stage} for model {model_name}.")
+    version = stage_versions[0]
+    model_uri = f"models:/{model_name}/{version.version}"
 
-    mlflow.artifacts.download_artifacts(
-        f"runs:/{model_run_id}/column_list.pkl", dst_path="column_list")
+    columns_path = mlflow.artifacts.download_artifacts(
+        f"runs:/{version.run_id}/column_list.pkl")
     input_data_df = pd.read_parquet(input_data)
     input_data_df.drop(columns=["user_id", "event_timestamp"], inplace=True)
 
-    with open("column_list/column_list.pkl", "rb") as f:
+    # 레거시 실습 파일. 신뢰할 수 있는 학습 run의 아티팩트만 읽는다.
+    with open(columns_path, "rb") as f:
         col_list = pickle.load(f)
-    input_data_df = pd.get_dummies(input_data_df, drop_first=True, sparse=False, dtype=float)
+    input_data_df = pd.get_dummies(input_data_df, drop_first=False, sparse=False, dtype=float)
     input_data_df = input_data_df.reindex(columns=col_list, fill_value=0)
 
     if model_type == "sklearn":
-        model = mlflow.sklearn.load_model(model_uri=f"models:/{model_name}/{model_stage}")
+        model = mlflow.sklearn.load_model(model_uri=model_uri)
     # xgboost, tensorflow도 같은 방식으로 분기
 
-    input_data_df["Predicted_Income_Class"] = [x[1] for x in model.predict_proba(input_data_df)]
+    positive_class_index = list(model.classes_).index(1)  # 학습 코드에서 1은 >50K
+    input_data_df["Predicted_Income_Class"] = model.predict_proba(input_data_df)[:, positive_class_index]
     Path(data_output).parent.mkdir(parents=True, exist_ok=True)
     input_data_df.to_parquet(data_output)
 ```
 
 | 단계 | 하는 일 |
 |------|---------|
-| 모델 찾기 | 모델 이름의 버전 중 `current_stage`가 `model_stage`(Production)인 버전의 run ID를 찾는다. 없으면 실패한다 |
+| 모델 찾기 | 레거시 Production 스테이지를 실제 모델 버전과 run ID로 한 번 해석한다. 없으면 실패한다 |
 | 열 목록 받기 | 그 run의 `column_list.pkl`을 내려받는다 |
-| 입력 정리 | `user_id`, `event_timestamp`를 지우고 학습 때와 같은 방식으로 더미 변환한다 |
+| 입력 정리 | `user_id`, `event_timestamp`를 지우고, 이번 배치에 있는 모든 범주를 더미 열로 만든다 |
 | 열 맞추기 | `reindex(columns=col_list, fill_value=0)`으로 학습 때의 90개 열 순서에 맞추고, 입력에 없는 범주 열은 0으로 채우며 모르는 열은 버린다 |
-| 모델 로드 | `model_type`에 따라 sklearn, XGBoost, TensorFlow 로더를 고른다 |
-| 예측 | `predict_proba`의 두 번째 열(`>50K` 확률)을 `Predicted_Income_Class`로 붙여 저장한다 |
+| 모델 로드 | 스테이지에서 해석한 모델 버전과 모델 형식에 맞는 로더를 사용한다. 위 예제는 sklearn 분기다 |
+| 예측 | 분류기의 `classes_`에서 `1`에 대응하는 확률을 `Predicted_Income_Class`에 저장한다 |
 
-`column_list.pkl`을 학습 때 함께 기록한 이유가 여기서 드러난다. 추론 입력에 어떤 범주가 등장하느냐에 따라 더미 열 구성이 달라지므로, 학습 때의 열 목록으로 다시 맞추지 않으면 모델은 같아도 다른 의미의 입력을 받게 된다.
+추론에서 다시 `drop_first=True`를 적용하면 요청 배치에 등장한 범주 중 하나를 떨어뜨린다. 한 행 요청만 들어오면 해당 범주의 더미 열이 전부 사라진다. 위 수정에서는 모든 더미 열을 만든 뒤 **학습 때 보존한 열 집합**으로 제한해 학습 시의 기준 범주를 그대로 적용한다. 단순 열 목록만 쓰면 미등록 범주와 기준 범주가 모두 0으로 표현될 수 있다. 새 모델에서는 학습된 인코더와 미등록 범주 처리 정책을 모델에 함께 고정한다.
+
+열 이름 배열만 저장할 때는 JSON이 적합하다. 기존 `column_list.pkl`은 학습 run과 출처가 확인된 레거시 파일로 한정하고, 새 버전에는 JSON이나 모델에 함께 저장한 전처리 계약을 사용한다. 운영의 [MLflow 모델 별칭](https://mlflow.org/docs/latest/ml/model-registry/)으로 이행할 때도 별칭을 매 단계에서 다시 조회하지 않고 실행 시작 시 확정한 버전을 사용한다.
+
+아래 두 행으로 과거 코드와 수정한 코드를 비교할 수 있다. 학습 시 기준 범주는 `Private`이고, `State-gov` 한 행만 보냈을 때도 `Workclass_State-gov`는 1이어야 한다.
+
+```python
+import pandas as pd
+
+batch = pd.DataFrame({"Workclass": ["Private", "State-gov"]}, index=[10, 2])
+training_columns = pd.get_dummies(batch, drop_first=True, dtype=float).columns
+
+def encode_for_prediction(rows):
+    return pd.get_dummies(rows, dtype=float).reindex(columns=training_columns, fill_value=0)
+
+single = batch.loc[[2]]
+old = pd.get_dummies(single, drop_first=True, dtype=float).reindex(
+    columns=training_columns, fill_value=0,
+)
+assert old.at[2, "Workclass_State-gov"] == 0
+assert encode_for_prediction(single).at[2, "Workclass_State-gov"] == 1
+pd.testing.assert_frame_equal(encode_for_prediction(single), encode_for_prediction(batch).loc[[2]])
+```
 
 #### 데이터 쓰기 컴포넌트
 
@@ -817,6 +857,8 @@ compiler.Compiler().compile(income_classifier_pipeline, "income_classifier_pipel
 
 - **캐시**: 모든 태스크에 `cachingOptions.enableCache: true`가 붙는다.
 
+입력값이 `entity_df.parquet`라는 경로나 `Production` 같은 별칭이면, 그 이름을 유지한 채 내용이나 모델을 바꿔도 파이프라인 파라미터는 같다. 같은 캐시가 사용되면 새 데이터의 배치 예측이 실행되지 않을 수 있다. 객체 버전이나 체크섬, 해석한 모델 버전을 입력에 전달하고, 바뀔 수 있는 외부 상태를 읽거나 외부에 결과를 쓰는 단계는 캐시를 끄는 편이 명확하다. 재시도하는 쓰기 단계에는 실행 ID를 출력 경로에 포함해 다른 실행 결과를 덮어쓰지 않게 한다.
+
 컴파일은 정의를 YAML로 바꿀 뿐 파드를 만들거나 데이터를 읽지 않는다. 이미지, 서비스 주소, 권한이 맞는지는 실제 실행에서 드러난다.
 
 컴파일된 YAML은 KFP UI의 Pipelines → Upload pipeline으로 올린다. 실행하려면 실험(experiment)을 만들고 그 아래 실행(run)을 만든다. KFP 실험은 파이프라인 실행을 정리·비교하는 단위이고, run은 파이프라인이 실제로 실행된 인스턴스다. MLflow의 실험과 이름이 같아도 별개 개념이다.
@@ -840,7 +882,27 @@ run을 만들 때 런타임 파라미터를 채운다. 서비스 주소는 PC가
 }
 ```
 
-`access_key`, `secret_key`도 파라미터로 넘기는데, 이 값은 KFP UI에 그대로 노출된다. 로컬 실습에서만 이렇게 쓰고, 운영에서는 Secret과 서비스 계정 권한으로 전달해야 한다.
+저자 파이프라인의 `access_key`, `secret_key`는 KFP UI와 실행 기록에 남는 일반 파라미터다. 위 JSON에서 두 값을 빼더라도, 원본 파이프라인은 필수 입력을 요구한다. 실제 키를 사용하는 환경에서는 다음처럼 **컴포넌트의 입력 계약까지 수정한 뒤** YAML을 다시 컴파일한다.
+
+1. 읽기·피처 조회·추론·쓰기 컴포넌트의 저장소 인증 파라미터를 제거하고, 클라이언트가 실행 환경의 자격 증명을 읽도록 변경한다. MinIO SDK를 직접 만드는 코드에서는 `os.environ["AWS_ACCESS_KEY_ID"]`와 `os.environ["AWS_SECRET_ACCESS_KEY"]`를 응용 코드에서 읽고, KFP 명령 인자로 넘기지 않는다.
+2. 파이프라인 함수에서도 두 인자를 제거한다. 쿠버네티스 플러그인을 사용하는 구성에서는 각 태스크에 필요한 Secret만 연결한다. KFP 실행 네임스페이스에 준비한 `income-input-reader`는 입력 버킷의 읽기 권한만 가진다.
+
+    ```python
+    from kfp import kubernetes
+
+    kubernetes.use_secret_as_env(
+        fetch_data_task,
+        secret_name="income-input-reader",
+        secret_key_to_env={
+            "access-key-id": "AWS_ACCESS_KEY_ID",
+            "secret-access-key": "AWS_SECRET_ACCESS_KEY",
+        },
+    )
+    ```
+
+3. 저장 태스크에는 대상 경로에 쓰는 별도 자격 증명을 사용한다. 컴파일한 YAML과 KFP 실행 상세에서 Secret의 이름과 키 참조만 보이고 실제 값이 남지 않는지 확인한다. 클러스터가 워크로드 아이덴티티를 지원하면 저장소 접근 권한을 해당 워크로드에 직접 부여할 수 있다.
+
+쿠버네티스 Secret의 접근은 RBAC로 제한하고, API 서버의 저장 시 암호화와 사용 중인 전송 경로도 확인한다. Feast 설정에는 엔드포인트 같은 비민감 값만 남겨 공유하고, Redis 비밀번호는 실행 시 조립한 설정이나 Secret 파일로 전달한다. 원격 저장소로 내보내는 설정 파일에 비밀번호를 같이 올리지 않는다. [KFP Kubernetes 확장](https://www.kubeflow.org/docs/components/pipelines/user-guides/core-functions/platform-specific-features/)
 
 ![KFP UI의 파이프라인 그래프](../assets/images/posts/ml-platform-week2/kfp-pipeline-graph.png)
 
@@ -976,7 +1038,7 @@ Argo CD는 책이 Kubeflow 설치에 고른 GitOps 도구이고, Argo Workflows�
 
 | 포트 | 대상 |
 |------|------|
-| 9000 | S3 API (MinIO 호환, `minio / minio123`) |
+| 9000 | S3 API (MinIO 호환, 클러스터 실습 설정의 자격 증명 사용) |
 | 8888 | 저장소 웹 UI (SeaweedFS Filer, 로그인 없음) |
 | 5000 | MLflow |
 | 6379 | Redis |
@@ -1018,7 +1080,7 @@ Argo CD는 책이 Kubeflow 설치에 고른 GitOps 도구이고, Argo Workflows�
 
 4. 과거 시점 조회, `feast materialize`, 온라인 조회를 차례로 실행한다.
 
-5. `feature_store.yaml`을 `feature-registry` 버킷에 올린다. 이 설정은 PC의 localhost용이므로 D 단계에서는 클러스터 주소용 설정을 따로 준비한다.
+5. `feature_store.yaml`은 PC의 localhost용이다. D 단계에서 사용할 클러스터 주소용 설정은 별도로 준비하고, 버킷에 올리는 사본에는 비밀번호를 포함하지 않는다.
 
 **D. Kubeflow Pipelines로 배치 추론**
 

@@ -156,7 +156,7 @@ sequenceDiagram
 ```bash
 bentoml build
 bentoml list
-bentoml containerize <bento-tag>
+bentoml containerize "${BENTO_TAG:?직전 빌드에서 확인한 Bento 태그를 지정한다}"
 ```
 
 명령의 태그는 직전 빌드가 출력한 값을 사용한다. 강의의 YOLO 예제는 당시 Runner 기반 API를 사용한다. 아래 로컬 분류 실습은 클래스 기반 서비스로 작성했으며, 버전을 섞어서 코드를 그대로 재사용할 수 있다고 가정하지 않는다.
@@ -284,6 +284,8 @@ sum(rate(bentoml_service_request_total{endpoint="/predict"}[5m]))
 
 이 식은 로컬에서 이름을 확인한 카운터의 사용 예다. Prometheus 수집을 실제로 연결한 실습은 아니다. 운영에서는 트래픽이 0인 구간과 재시작, 같은 엔드포인트를 제공하는 여러 버전을 고려해 그룹과 최소 표본 조건을 결정한다. 지연 시간은 필요하면 서비스와 모델 버전별로 히스토그램을 집계한다.
 
+서비스가 아직 5xx를 반환하지 않았다면 해당 상태 코드의 시계열 자체가 없을 수 있다. 이때 PromQL의 분자가 빈 벡터라 오류율 역시 표시되지 않을 수 있다. 분모인 전체 요청 시계열이 있는 그룹에서만 분자를 0으로 채우고, 스크레이프 중단이나 전체 요청량 0인 구간은 별도 상태로 본다. 최소 표본 조건을 둔 경보는 분모에 실제 요청이 들어왔을 때만 평가한다.
+
 ### 드리프트와 품질 저하의 조사 순서
 
 1. 비교할 기간, 모델 버전, 입력 스키마를 맞춘다.
@@ -397,7 +399,8 @@ curl -fsS "$BASE/metrics" |
 ```python title="export_model.py"
 import mlflow.pyfunc
 import pandas as pd
-from mlflow.models import infer_signature
+from mlflow.models import ModelSignature
+from mlflow.types import ColSpec, Schema
 
 
 class Recommender(mlflow.pyfunc.PythonModel):
@@ -412,16 +415,22 @@ class Recommender(mlflow.pyfunc.PythonModel):
 
 
 example = pd.DataFrame({"user": [49, 49], "movie": [99, 199]})
+signature = ModelSignature(
+    inputs=Schema([ColSpec("long", "user"), ColSpec("long", "movie")]),
+    outputs=Schema([ColSpec("double")]),
+)
 mlflow.pyfunc.save_model(
     path="reco_pyfunc",
     python_model=Recommender(),
-    signature=infer_signature(example, [3.8, 3.2]),
+    signature=signature,
     input_example=example,
     pip_requirements=["mlflow-skinny==3.10.1", "pandas==2.3.3"],
 )
 ```
 
 이 데이터에서는 사용자 49의 편향이 +0.3이고 영화 99와 199의 편향이 각각 +0.5, −0.1이다. 기준값 3.0에 더하면 3.8과 3.2가 된다. `fillna(0.0)`은 알려지지 않은 **정수 ID**에 적용하는 폴백이다. 열이 없거나 문자열을 정수로 읽지 못하는 호출은 점수 함수에 전달되기 전에 서명 검사에서 거절된다.
+
+`ModelSignature`에 `user`, `movie`의 이름과 64비트 정수 자료형을 명시했다. 가벼운 `mlflow-skinny` 환경에서 예시 데이터로부터 스키마를 추정할 때 `AnyType`으로 기록되는 경우가 있었다. 모델을 다시 저장한 뒤 설치 폴더의 `MLmodel`에서 `signature`가 두 이름을 가리키는지 확인한다.
 
 ### 환경을 고정하고 로컬 서버 기동
 
@@ -512,6 +521,19 @@ YOLO나 실제 추천 모델로 바꾸어도 API에서 모델 호출과 오류 �
 
 예측 결과를 재검증하려면 어느 버전이 어떤 요청을 처리했는지 나중에 알 수 있어야 한다. 별칭을 되돌리는 동작과 이미 떠 있는 서빙 프로세스를 이전 아티팩트로 되돌리는 동작도 구분한다. 운영 환경의 로딩 방식에 따라 프로세스 재시작이나 배포 갱신이 필요할 수 있다.
 
+### 공유 환경에서 서빙 API 공개 범위를 제한하기
+
+로컬 실습의 프로브·추론 서버는 `127.0.0.1`에 열린다. Kubernetes에서 호출자를 늘릴 때는 인증된 게이트웨이나 내부 서비스 경로를 통해 `/predict` 또는 `/invocations`에 접근하게 한다. 관리용 엔드포인트와 메트릭은 운영자와 수집기의 접근 범위에 둔다. 입력에는 본문 크기, 배치 행 수, 형식별 타임아웃을 적용한다. 이미지 서비스라면 바이트 제한 외에 디코딩 이후의 해상도도 확인한다.
+
+| 확인할 요청 | 남길 결과 |
+| --- | --- |
+| 허용된 호출자의 정상 입력 | 실제 배포된 모델 버전과 예측 응답을 확인한다. |
+| 인증 없이 보낸 추론 요청 | 인증 또는 인가 경계에서 거절된 상태와 추론 호출이 발생하지 않았음을 확인한다. |
+| 제한을 넘는 이미지나 배치 | 게이트웨이 또는 애플리케이션에서 크기 오류를 반환하고 모델 자원 사용량이 늘지 않는지 본다. |
+| 이전 버전으로 전환한 직후의 요청 | 새 프로세스의 준비 상태와 실제 응답이 이전 버전을 가리키는지 확인한다. |
+
+MLflow PyFunc 예제의 로컬 모델 폴더는 위 코드에서 직접 생성한 것이다. 팀의 모델을 올릴 때는 승인된 레지스트리와 아티팩트 권한을 사용하고, 모델과 컨테이너 버전을 배포 기록에 고정한다. 로컬 MLflow의 입력 오류에는 전송한 값이 포함될 수 있었다. 공유 API에서는 검증 단계의 원문 오류를 그대로 전달하지 않고, 잘못된 필드 이름과 오류 코드처럼 입력을 고치는 데 필요한 값만 반환한다.
+
 ### 어떤 문제를 어디까지 확인했는가
 
 - **로컬에서 실행 확인:** MLflow의 정상·누락·타입 오류 응답과 BentoML의 프로브·입력 검증·메트릭 변화.
@@ -535,6 +557,6 @@ YOLO나 실제 추천 모델로 바꾸어도 API에서 모델 호출과 오류 �
 - 머신러닝 플랫폼 엔지니어링 CH9–11
 - 11월 15일 스터디 강의 녹화 1·2편. 시연 내용과 위치를 확인했으며, 위 실행 결과는 강의 화면 기준이다.
 - [MLflow](https://mlflow.org/docs/latest/)
-- [BentoML](https://docs.bentoml.com/)
+- [BentoML](https://docs.bentoml.com/en/latest/)
 - [KServe](https://kserve.github.io/website/)
 - [SHAP](https://shap.readthedocs.io/)
